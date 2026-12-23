@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
-using System.Linq;
+using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -13,23 +16,28 @@ namespace WizMoodLight
 {
     public partial class MainForm : Form
     {
-        private System.Windows.Forms.Timer screenCaptureTimer;
-        private UdpClient udpClient;
-        private string wizBulbIP = ""; // Set this to your Wiz bulb IP
-        private int wizBulbPort = 38899;
-        private bool isRunning = false;
-        private int updateInterval = 1500; // milliseconds
+        private const int WizBulbPort = 38899;
+        private const int ConnectionTimeoutMs = 2000;
 
-        // UI Controls
-        private TextBox ipTextBox;
-        private NumericUpDown intervalNumeric;
-        private NumericUpDown dimUpDown;
-        private NumericUpDown sampleSizeUpDown;
-        private Button startButton;
-        private Button stopButton;
-        private Panel colorPreview;
-        private Label statusLabel;
-        private CheckBox smoothTransitionCheckBox;
+        private readonly System.Windows.Forms.Timer screenCaptureTimer;
+        private UdpClient? udpClient;
+        private IPEndPoint? bulbEndPoint;
+        private CancellationTokenSource? runCts;
+        private bool isRunning;
+        private bool isProcessingTick;
+        private int updateInterval = 1500;
+        private int tickCount;
+        private Color? lastSentColor;
+
+        private TextBox ipTextBox = null!;
+        private NumericUpDown intervalNumeric = null!;
+        private NumericUpDown dimUpDown = null!;
+        private NumericUpDown sampleSizeUpDown = null!;
+        private Button startButton = null!;
+        private Button stopButton = null!;
+        private Panel colorPreview = null!;
+        private Label statusLabel = null!;
+        private CheckBox smoothTransitionCheckBox = null!;
 
         public MainForm()
         {
@@ -46,7 +54,6 @@ namespace WizMoodLight
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
 
-            // IP Address input
             var ipLabel = new Label
             {
                 Text = "Wiz Bulb IP Address:",
@@ -59,11 +66,10 @@ namespace WizMoodLight
             {
                 Location = new Point(20, 45),
                 Size = new Size(150, 25),
-                Text = "192.168.0.107" // Default IP
+                Text = "192.168.0.107"
             };
             this.Controls.Add(ipTextBox);
 
-            // Update interval
             var intervalLabel = new Label
             {
                 Text = "Update Interval (ms):",
@@ -83,7 +89,6 @@ namespace WizMoodLight
             };
             this.Controls.Add(intervalNumeric);
 
-            // Smooth transition option
             smoothTransitionCheckBox = new CheckBox
             {
                 Text = "Smooth transitions",
@@ -93,7 +98,6 @@ namespace WizMoodLight
             };
             this.Controls.Add(smoothTransitionCheckBox);
 
-            // Control buttons
             startButton = new Button
             {
                 Text = "Start Mood Lighting",
@@ -115,7 +119,6 @@ namespace WizMoodLight
             stopButton.Click += StopButton_Click;
             this.Controls.Add(stopButton);
 
-            // Color preview
             var previewLabel = new Label
             {
                 Text = "Current Color:",
@@ -133,21 +136,21 @@ namespace WizMoodLight
             };
             this.Controls.Add(colorPreview);
 
-            // Status label
             statusLabel = new Label
             {
                 Text = "Ready",
-                Location = new Point(20, 200),
-                Size = new Size(350, 40),
-                ForeColor = Color.Blue
+                Location = new Point(20, 185),
+                Size = new Size(350, 45),
+                ForeColor = Color.Blue,
+                AutoEllipsis = true
             };
             this.Controls.Add(statusLabel);
 
             var dimLabel = new Label
             {
-                Text = "Dim",
+                Text = "Brightness / Dim (%):",
                 Location = new Point(20, 240),
-                Size = new Size(120, 20)
+                Size = new Size(150, 20)
             };
             this.Controls.Add(dimLabel);
 
@@ -164,9 +167,9 @@ namespace WizMoodLight
 
             var sampleLabel = new Label
             {
-                Text = "Sample size",
+                Text = "Sample step (px):",
                 Location = new Point(20, 300),
-                Size = new Size(120, 20)
+                Size = new Size(150, 20)
             };
             this.Controls.Add(sampleLabel);
 
@@ -182,119 +185,279 @@ namespace WizMoodLight
             this.Controls.Add(sampleSizeUpDown);
         }
 
-        private async void StartButton_Click(object sender, EventArgs e)
+        private async void StartButton_Click(object? sender, EventArgs e)
         {
-            wizBulbIP = ipTextBox.Text.Trim();
-            if (string.IsNullOrEmpty(wizBulbIP))
+            string ipInput = ipTextBox.Text.Trim();
+            if (!IPAddress.TryParse(ipInput, out IPAddress? parsedIp))
             {
-                MessageBox.Show("Please enter the Wiz bulb IP address.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Please enter a valid Wiz bulb IP address (e.g. 192.168.1.50).", "Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             updateInterval = (int)intervalNumeric.Value;
+            bulbEndPoint = new IPEndPoint(parsedIp, WizBulbPort);
 
-            statusLabel.Text = "Testing connection to Wiz bulb...";
+            startButton.Enabled = false;
+            ipTextBox.Enabled = false;
+            intervalNumeric.Enabled = false;
+            statusLabel.Text = $"Testing connection to Wiz bulb at {ipInput}...";
 
-            udpClient = new UdpClient();
-            udpClient.Client.ReceiveTimeout = 1000;
+            DisposeUdpClient();
+            udpClient = new UdpClient(parsedIp.AddressFamily);
 
-            if (await TestBulbConnection())
+            bool connected = await TestBulbConnectionAsync(udpClient, bulbEndPoint);
+            if (IsDisposed || Disposing)
+            {
+                DisposeUdpClient();
+                return;
+            }
+
+            if (connected)
             {
                 isRunning = true;
+                tickCount = 0;
+                lastSentColor = null;
+                runCts?.Dispose();
+                runCts = new CancellationTokenSource();
+
                 screenCaptureTimer.Interval = updateInterval;
                 screenCaptureTimer.Start();
 
-                startButton.Enabled = false;
                 stopButton.Enabled = true;
-                ipTextBox.Enabled = false;
-                intervalNumeric.Enabled = false;
-
                 statusLabel.Text = "Mood lighting active - analyzing screen colors...";
+
+                await ProcessTickAsync();
             }
             else
             {
-                MessageBox.Show($"Could not connect to Wiz bulb at {wizBulbIP}. Please check the IP address and ensure the bulb is on the same network.",
+                DisposeUdpClient();
+                bulbEndPoint = null;
+                startButton.Enabled = true;
+                ipTextBox.Enabled = true;
+                intervalNumeric.Enabled = true;
+
+                MessageBox.Show($"Could not connect to Wiz bulb at {ipInput}. Please check the IP address and ensure the bulb is on the same network.",
                     "Connection Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 statusLabel.Text = "Connection failed";
             }
         }
 
-        private void StopButton_Click(object sender, EventArgs e)
+        private void StopButton_Click(object? sender, EventArgs e)
+        {
+            StopMoodLighting("Mood lighting stopped");
+        }
+
+        private void StopMoodLighting(string statusMessage)
         {
             isRunning = false;
             screenCaptureTimer.Stop();
 
-            startButton.Enabled = true;
-            stopButton.Enabled = false;
-            ipTextBox.Enabled = true;
-            intervalNumeric.Enabled = true;
+            if (runCts != null)
+            {
+                try
+                {
+                    runCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                runCts.Dispose();
+                runCts = null;
+            }
 
-            statusLabel.Text = "Mood lighting stopped";
-            colorPreview.BackColor = Color.Black;
+            DisposeUdpClient();
+            bulbEndPoint = null;
+            lastSentColor = null;
+
+            if (!IsDisposed && !Disposing)
+            {
+                startButton.Enabled = true;
+                stopButton.Enabled = false;
+                ipTextBox.Enabled = true;
+                intervalNumeric.Enabled = true;
+                statusLabel.Text = statusMessage;
+                colorPreview.BackColor = Color.Black;
+            }
         }
 
-        int tick = 0;
-        private async void ScreenCaptureTimer_Tick(object sender, EventArgs e)
+        private async void ScreenCaptureTimer_Tick(object? sender, EventArgs e)
         {
-            if (!isRunning) return;
+            await ProcessTickAsync();
+        }
 
+        private async Task ProcessTickAsync()
+        {
+            if (!isRunning || isProcessingTick)
+            {
+                return;
+            }
+
+            CancellationToken token = runCts?.Token ?? CancellationToken.None;
+            int sampleStep = (int)sampleSizeUpDown.Value;
+            int dimming = Math.Clamp((int)dimUpDown.Value, 10, 100);
+            bool useSmoothTransition = smoothTransitionCheckBox.Checked;
+            Rectangle? screenBounds = Screen.PrimaryScreen?.Bounds;
+
+            isProcessingTick = true;
             try
             {
-                var dominantColor = GetDominantScreenColor();
-                colorPreview.BackColor = dominantColor;
+                Color targetColor = screenBounds.HasValue
+                    ? await Task.Run(() => GetDominantScreenColor(screenBounds.Value, sampleStep), token)
+                    : Color.White;
+                if (!isRunning || token.IsCancellationRequested || IsDisposed || Disposing)
+                {
+                    return;
+                }
 
-                await SetBulbColor(dominantColor);
-                statusLabel.Text = $"{tick++} Color updated: R={dominantColor.R}, G={dominantColor.G}, B={dominantColor.B}";
+                if (useSmoothTransition && lastSentColor.HasValue && lastSentColor.Value != targetColor)
+                {
+                    await TransitionBulbColorAsync(lastSentColor.Value, targetColor, dimming, token);
+                }
+                else
+                {
+                    colorPreview.BackColor = targetColor;
+                    await SetBulbColorAsync(targetColor, dimming, token);
+                }
+
+                if (!isRunning || token.IsCancellationRequested || IsDisposed || Disposing)
+                {
+                    return;
+                }
+
+                lastSentColor = targetColor;
+                statusLabel.Text = $"{++tickCount} Color updated: R={targetColor.R}, G={targetColor.G}, B={targetColor.B}";
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
-                statusLabel.Text = $"Error: {ex.Message}";
+                if (isRunning && !IsDisposed && !Disposing)
+                {
+                    statusLabel.Text = $"Error: {ex.Message}";
+                }
+            }
+            finally
+            {
+                isProcessingTick = false;
             }
         }
-        
 
-        private Color GetDominantScreenColor()
+        private async Task TransitionBulbColorAsync(Color startColor, Color endColor, int dimming, CancellationToken token)
         {
-            var bounds = Screen.PrimaryScreen.Bounds;
-            using (var bitmap = new Bitmap(bounds.Width, bounds.Height))
+            const int steps = 8;
+            int totalDurationMs = Math.Clamp(updateInterval - 50, 120, 400);
+            int stepDelayMs = Math.Max(20, totalDurationMs / steps);
+
+            for (int step = 1; step <= steps; step++)
             {
-                using (var graphics = Graphics.FromImage(bitmap))
+                token.ThrowIfCancellationRequested();
+                double progress = (double)step / steps;
+                Color blended = Color.FromArgb(
+                    (int)Math.Round(startColor.R + (endColor.R - startColor.R) * progress),
+                    (int)Math.Round(startColor.G + (endColor.G - startColor.G) * progress),
+                    (int)Math.Round(startColor.B + (endColor.B - startColor.B) * progress)
+                );
+
+                if (!IsDisposed && !Disposing)
                 {
-                    graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size);
+                    colorPreview.BackColor = blended;
                 }
 
-                var colorCounts = new Dictionary<Color, int>();
-                int sampleSize = (int)sampleSizeUpDown.Value;
-
-                for (int x = 0; x < bounds.Width; x += sampleSize)
+                await SetBulbColorAsync(blended, dimming, token);
+                if (step < steps)
                 {
-                    for (int y = 0; y < bounds.Height; y += sampleSize)
+                    await Task.Delay(stepDelayMs, token);
+                }
+            }
+        }
+
+        private static Color GetDominantScreenColor(Rectangle bounds, int sampleStep)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                return Color.White;
+            }
+
+            int step = Math.Max(1, sampleStep);
+            using var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size);
+            }
+
+            var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            BitmapData bitmapData = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            byte[] pixels;
+            int stride = bitmapData.Stride;
+            try
+            {
+                pixels = new byte[Math.Abs(stride) * bitmap.Height];
+                Marshal.Copy(bitmapData.Scan0, pixels, 0, pixels.Length);
+            }
+            finally
+            {
+                bitmap.UnlockBits(bitmapData);
+            }
+
+            var buckets = new Dictionary<int, (long SumR, long SumG, long SumB, int Count)>();
+
+            for (int y = 0; y < bitmap.Height; y += step)
+            {
+                int rowOffset = y * stride;
+                for (int x = 0; x < bitmap.Width; x += step)
+                {
+                    int pixelOffset = rowOffset + (x * 4);
+                    byte blue = pixels[pixelOffset];
+                    byte green = pixels[pixelOffset + 1];
+                    byte red = pixels[pixelOffset + 2];
+
+                    int maxChannel = Math.Max(red, Math.Max(green, blue));
+                    int minChannel = Math.Min(red, Math.Min(green, blue));
+                    double brightness = (maxChannel + minChannel) / 510.0;
+                    if (brightness <= 0.1)
                     {
-                        var pixel = bitmap.GetPixel(x, y);
-                        var quantized = Color.FromArgb(
-                            (pixel.R / 32) * 32,
-                            (pixel.G / 32) * 32,
-                            (pixel.B / 32) * 32
-                        );
+                        continue;
+                    }
 
-                        if (quantized.GetBrightness() <= 0.1) continue;
-
-                        if (colorCounts.ContainsKey(quantized))
-                            colorCounts[quantized]++;
-                        else
-                            colorCounts[quantized] = 1;
+                    int key = ((red >> 5) << 10) | ((green >> 5) << 5) | (blue >> 5);
+                    if (buckets.TryGetValue(key, out var existing))
+                    {
+                        buckets[key] = (existing.SumR + red, existing.SumG + green, existing.SumB + blue, existing.Count + 1);
+                    }
+                    else
+                    {
+                        buckets[key] = (red, green, blue, 1);
                     }
                 }
-
-                var dominantColor = colorCounts
-                    .OrderByDescending(kvp => kvp.Value)
-                    .FirstOrDefault().Key;
-
-                return dominantColor == Color.Empty ? Color.White : dominantColor;
             }
+
+            if (buckets.Count == 0)
+            {
+                return Color.White;
+            }
+
+            (long SumR, long SumG, long SumB, int Count) bestBucket = default;
+            foreach (var bucket in buckets.Values)
+            {
+                if (bucket.Count > bestBucket.Count)
+                {
+                    bestBucket = bucket;
+                }
+            }
+
+            int avgR = (int)(bestBucket.SumR / bestBucket.Count);
+            int avgG = (int)(bestBucket.SumG / bestBucket.Count);
+            int avgB = (int)(bestBucket.SumB / bestBucket.Count);
+            if (avgR == 0 && avgG == 0 && avgB == 0)
+            {
+                return Color.White;
+            }
+
+            return Color.FromArgb(avgR, avgG, avgB);
         }
 
-        private async Task<bool> TestBulbConnection()
+        private static async Task<bool> TestBulbConnectionAsync(UdpClient client, IPEndPoint endPoint)
         {
             try
             {
@@ -306,16 +469,16 @@ namespace WizMoodLight
                 };
 
                 string json = JsonSerializer.Serialize(testCommand);
-                Console.WriteLine(json);
+                Debug.WriteLine(json);
                 byte[] data = Encoding.UTF8.GetBytes(json);
 
-                Console.WriteLine("Sending");
-                await udpClient.SendAsync(data, data.Length, wizBulbIP, wizBulbPort);
-                Console.WriteLine("Sent");
-                var result = await udpClient.ReceiveAsync();
+                using var timeoutCts = new CancellationTokenSource(ConnectionTimeoutMs);
+                await client.SendAsync(data, endPoint, timeoutCts.Token);
+                UdpReceiveResult result = await client.ReceiveAsync(timeoutCts.Token);
                 string response = Encoding.UTF8.GetString(result.Buffer);
 
-                return response.Contains("result");
+                using JsonDocument document = JsonDocument.Parse(response);
+                return document.RootElement.TryGetProperty("result", out _);
             }
             catch
             {
@@ -323,55 +486,106 @@ namespace WizMoodLight
             }
         }
 
-        private async Task SetBulbColor(Color color)
+        private async Task SetBulbColorAsync(Color color, int dimming, CancellationToken token)
         {
+            UdpClient? client = udpClient;
+            IPEndPoint? endPoint = bulbEndPoint;
+            if (client == null || endPoint == null)
+            {
+                return;
+            }
+
             try
             {
+                DrainPendingResponses(client);
+
                 var command = new
                 {
                     id = 1,
                     method = "setPilot",
                     @params = new
                     {
-                        r = color.R,
-                        g = color.G,
-                        b = color.B,
-                        dimming = dimUpDown.Value
+                        state = true,
+                        r = (int)color.R,
+                        g = (int)color.G,
+                        b = (int)color.B,
+                        dimming
                     }
                 };
 
                 string json = JsonSerializer.Serialize(command);
-                Console.WriteLine(json);
+                Debug.WriteLine(json);
                 byte[] data = Encoding.UTF8.GetBytes(json);
 
-                await udpClient.SendAsync(data, data.Length, wizBulbIP, wizBulbPort);
+                await client.SendAsync(data, endPoint, token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                throw new Exception($"Failed to set bulb color: {ex.Message}");
+                throw new InvalidOperationException($"Failed to set bulb color: {ex.Message}", ex);
+            }
+        }
+
+        private static void DrainPendingResponses(UdpClient client)
+        {
+            try
+            {
+                if (!client.Client.IsBound)
+                {
+                    return;
+                }
+
+                IPAddress anyAddress = client.Client.AddressFamily == AddressFamily.InterNetworkV6
+                    ? IPAddress.IPv6Any
+                    : IPAddress.Any;
+                int drained = 0;
+                while (client.Available > 0 && drained < 16)
+                {
+                    IPEndPoint remote = new IPEndPoint(anyAddress, 0);
+                    client.Receive(ref remote);
+                    drained++;
+                }
+            }
+            catch (SocketException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private void DisposeUdpClient()
+        {
+            if (udpClient != null)
+            {
+                try
+                {
+                    udpClient.Close();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                udpClient.Dispose();
+                udpClient = null;
             }
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            isRunning = false;
-            screenCaptureTimer?.Stop();
-            screenCaptureTimer?.Dispose();
-            udpClient?.Close();
-            udpClient?.Dispose();
+            StopMoodLighting("Closed");
+            screenCaptureTimer.Dispose();
             base.OnFormClosed(e);
         }
     }
 
     internal static class Program
     {
-        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
-        private static extern bool AllocConsole();
-
         [STAThread]
         static void Main()
         {
-            AllocConsole(); // attach a console
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());

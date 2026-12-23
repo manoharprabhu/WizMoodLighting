@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wiz Mood Lighting</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>Wiz Mood Lighting</h1>
+      <span class="status" id="statusPill" data-state="idle">
+        <span id="statusPillText">Idle</span>
+      </span>
+    </header>
+
+    <div class="notice hidden" id="secureContextBanner"></div>
+
+    <section class="section">
+      <h2>Bulb</h2>
+      <label class="label" for="bulbIpsInput">Wiz IP address(es), comma-separated</label>
+      <div class="row">
+        <input
+          id="bulbIpsInput"
+          type="text"
+          placeholder="192.168.1.50"
+          autocomplete="off"
+        />
+        <button id="scanButton" type="button">Scan</button>
+        <button id="testButton" type="button">Test</button>
+      </div>
+
+      <div id="discoveredContainer" class="discovered-list hidden"></div>
+      <div id="connectionResults" class="connection-results"></div>
+
+      <label class="checkbox">
+        <input id="restoreStateCheckbox" type="checkbox" checked />
+        <span>Restore previous bulb state on stop</span>
+      </label>
+    </section>
+
+    <section class="section">
+      <h2>Screen Sync</h2>
+      <div class="row">
+        <button id="startButton" class="primary" type="button">Start</button>
+        <button id="stopButton" type="button" disabled>Stop</button>
+      </div>
+
+      <p id="previewPlaceholder" class="hint">Pick a screen, window, or tab after clicking Start.</p>
+      <video id="screenVideo" autoplay muted playsinline class="preview hidden"></video>
+
+      <div class="color-row">
+        <div id="colorSwatch" class="color-swatch"></div>
+        <div class="color-meta">
+          <span class="mono" id="colorHex">#000000</span>
+          <span class="muted" id="colorRgb">RGB(0, 0, 0)</span>
+          <span class="muted" id="colorStats">0 updates sent</span>
+        </div>
+      </div>
+
+      <div class="history-strip" id="colorHistory" aria-label="Recent detected colors"></div>
+    </section>
+
+    <section class="section">
+      <h2>Settings</h2>
+      <div class="settings-grid">
+        <label class="field">
+          <span class="label">Color mode</span>
+          <select id="modeSelect">
+            <option value="vibrant">Vibrant</option>
+            <option value="dominant">Dominant</option>
+            <option value="average">Average</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <div class="slider-header">
+            <span class="label">Brightness</span>
+            <output id="dimmingValue">100%</output>
+          </div>
+          <input id="dimmingRange" type="range" min="10" max="100" step="1" value="100" />
+        </label>
+
+        <label class="field">
+          <div class="slider-header">
+            <span class="label">Update interval</span>
+            <output id="intervalValue">500 ms</output>
+          </div>
+          <input id="intervalRange" type="range" min="100" max="5000" step="50" value="500" />
+        </label>
+
+        <label class="field">
+          <div class="slider-header">
+            <span class="label">Sample step</span>
+            <output id="sampleStepValue">2 px</output>
+          </div>
+          <input id="sampleStepRange" type="range" min="1" max="12" step="1" value="2" />
+        </label>
+
+        <label class="field">
+          <div class="slider-header">
+            <span class="label">Ignore dark pixels</span>
+            <output id="minBrightnessValue">10%</output>
+          </div>
+          <input id="minBrightnessRange" type="range" min="0" max="30" step="1" value="10" />
+        </label>
+
+        <label class="checkbox align-end">
+          <input id="smoothCheckbox" type="checkbox" checked />
+          <span>Smooth transitions</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>Manual Test</h2>
+      <div class="row">
+        <input id="manualColorInput" type="color" value="#2563eb" aria-label="Manual bulb color" />
+        <button id="applyManualButton" type="button">Send Color</button>
+        <button id="turnOffButton" type="button">Turn Off</button>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="log-header">
+        <h2>Log</h2>
+        <button id="clearLogButton" class="small" type="button">Clear</button>
+      </div>
+      <ul id="activityLog" class="activity-log"></ul>
+    </section>
+  </main>
+
+  <canvas id="analysisCanvas" width="160" height="90" class="hidden"></canvas>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

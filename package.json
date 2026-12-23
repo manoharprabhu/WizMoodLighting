@@ -1,0 +1,22 @@
+{
+  "name": "wiz-mood-lighting",
+  "version": "1.0.0",
+  "description": "Cross-platform Node.js web controller for Wiz smart bulb screen-reactive mood lighting",
+  "type": "module",
+  "main": "web/server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node web/server.js",
+    "start:open": "node web/server.js --open",
+    "test": "node --test web/test/*.test.js"
+  },
+  "keywords": [
+    "wiz",
+    "mood-lighting",
+    "ambient-light",
+    "screen-sync",
+    "udp"
+  ]
+}
